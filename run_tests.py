@@ -28,6 +28,64 @@ SUMMARY_RE = re.compile(
 )
 LIST_ENTRY_RE = re.compile(r"^(?P<kind>[APT])\s+(?P<name>.+?)\s+=>")
 
+# Declares the function after it as exported from a DLL. MSVC exports only
+# what is marked; gcc and clang (mingw included) export every symbol.
+DLL_EXPORT = "#if defined(_MSC_VER)\n__declspec(dllexport)\n#endif\n"
+
+# Seconds a single command may run before the suite kills it and fails the
+# test, so a hung bake never stalls the whole run.
+COMMAND_TIMEOUT = float(os.environ.get("BAKE_TEST_COMMAND_TIMEOUT", "300"))
+
+
+def kill_process_tree(proc: subprocess.Popen, sig: int = signal.SIGKILL if hasattr(signal, "SIGKILL") else signal.SIGTERM) -> None:
+    """Kill proc and the processes it started.
+
+    Killing only bake leaves the program it runs alive, holding the output
+    pipe open (so reads and waits never return) and, on Windows, locking files
+    under test/tmp. On POSIX the process must have been started with
+    start_new_session=True for its group to be killed.
+    """
+    if proc.poll() is not None:
+        return
+    if platform.system() == "Windows":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=60, check=False)
+    else:
+        try:
+            # Never the suite's own group: a process started without
+            # start_new_session shares it.
+            pgid = os.getpgid(proc.pid)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def communicate_or_kill(proc: subprocess.Popen, timeout: float = COMMAND_TIMEOUT) -> tuple[str, str]:
+    """Wait for proc and return its output, killing its tree after timeout.
+
+    subprocess.run(timeout=...) kills only the direct child and then waits
+    for the pipes again, which on Windows hangs while a grandchild holds them.
+    """
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        raise AssertionError(
+            f"Command timed out after {timeout:.0f}s and was killed\n"
+            f"cmd: {' '.join(map(str, proc.args))}\n"
+            f"output:\n{out or ''}{err or ''}") from None
+    return out or "", err or ""
+
 
 @dataclass(frozen=True)
 class ListState:
@@ -55,9 +113,69 @@ class BakeTests(unittest.TestCase):
         cls.git_snapshot_before = cls.git_snapshot()
 
         cls._remove_stale_build_state()
-        cls.run_cmd(["make", "clean"])
-        cls.run_cmd(["make", "-j", "8"])
+        if cls._use_msvc():
+            shutil.rmtree(cls.repo_root / "build", ignore_errors=True)
+            cls.msvc_build()
+        else:
+            cls.run_cmd(["make", "clean"])
+            cls.run_cmd(["make", "-j", "8"])
         cls.bake(["setup", "--local"])
+
+    @staticmethod
+    def _use_msvc() -> bool:
+        """Whether to build bake with MSVC instead of the Makefile.
+
+        The Makefile drives gcc-style compilers through make; a Windows shell
+        set up for Visual Studio (such as box's launch_box.ps1) has cl but
+        usually no make.
+        """
+        return (platform.system() == "Windows"
+                and shutil.which("make") is None
+                and shutil.which("cl") is not None)
+
+    @classmethod
+    def msvc_build(cls, unit: bool = False) -> None:
+        """Build build/bake.exe, or build/bake_unit_tests.exe with unit, with cl.
+
+        Mirrors the Makefile: every source compiles to its own object (sources
+        in different folders share file names), and the unit tests link every
+        object but main's.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        obj_dir = cls.repo_root / "build" / "obj"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        common = ["cl", "/nologo", "/std:c11", "/W3", "/Zi", "/Od", "/MD", "/utf-8", "/FS",
+                  "/D_CRT_SECURE_NO_WARNINGS", f"/Fd{obj_dir / 'bake.pdb'}"]
+        units: list[tuple[str, list[str]]] = []
+        for src in sorted((cls.repo_root / "src").rglob("*.c")):
+            rel = src.relative_to(cls.repo_root).as_posix()
+            units.append((rel, ["/Iinclude", "/Ideps", "/Isrc"]))
+        units.append(("deps/parson.c", ["/Ideps"]))
+        units.append(("deps/flecs.c", ["/DFLECS_CUSTOM_BUILD", "/DFLECS_LOG",
+                                       "/DFLECS_OS_API_IMPL", "/Ideps"]))
+        if unit:
+            units.append(("test/unit/unit_tests.c", ["/Iinclude", "/Ideps", "/Isrc"]))
+
+        def compile_unit(entry: tuple[str, list[str]]) -> Path:
+            rel, flags = entry
+            obj = obj_dir / (rel.replace("/", "_")[:-2] + ".obj")
+            src = cls.repo_root / rel
+            if not obj.exists() or obj.stat().st_mtime < src.stat().st_mtime:
+                cls.run_cmd([*common, *flags, "/c", rel, f"/Fo{obj}"])
+            return obj
+
+        with ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
+            objs = list(pool.map(compile_unit, units))
+
+        if unit:
+            objs = [o for o in objs if o.name != "src_main.obj"]
+            out = cls.repo_root / "build" / "bake_unit_tests.exe"
+        else:
+            objs = [o for o in objs if o.name != "test_unit_unit_tests.obj"]
+            out = cls.bake_bin
+        cls.run_cmd(["link", "/nologo", "/DEBUG", f"/OUT:{out}",
+                     *map(str, objs), "dbghelp.lib", "ws2_32.lib"])
 
     @classmethod
     def _remove_stale_build_state(cls) -> None:
@@ -94,6 +212,10 @@ class BakeTests(unittest.TestCase):
         and diverges from the empty test/tmp that CI starts every job with.
         Set BAKE_TEST_KEEP_TMP=1 to keep the trees for debugging.
         """
+        # Stop what the test started (see stop_process) before its trees are
+        # removed: on Windows a running program locks its files.
+        self.doCleanups()
+
         if os.environ.get("BAKE_TEST_KEEP_TMP"):
             return
 
@@ -109,6 +231,54 @@ class BakeTests(unittest.TestCase):
             else:
                 entry.unlink(missing_ok=True)
 
+    def load_library(self, path: str) -> ctypes.CDLL:
+        """Load a shared library the test built, unloading it again at cleanup:
+        Windows cannot delete a DLL that is still loaded."""
+        lib = ctypes.CDLL(path)
+        self.addCleanup(self.unload_library, lib)
+        return lib
+
+    @staticmethod
+    def unload_library(lib: ctypes.CDLL) -> None:
+        """Unload a library from load_library before the test deletes it;
+        does nothing when it is already unloaded or off Windows."""
+        if platform.system() != "Windows" or not lib._handle:
+            return
+        free = ctypes.WinDLL("kernel32").FreeLibrary
+        free.argtypes = [ctypes.c_void_p]
+        free(lib._handle)
+        lib._handle = 0
+
+    @staticmethod
+    def windows_long_paths_enabled() -> bool:
+        """True unless this is Windows with paths limited to MAX_PATH."""
+        if platform.system() != "Windows":
+            return True
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"SYSTEM\CurrentControlSet\Control\FileSystem") as key:
+                return winreg.QueryValueEx(key, "LongPathsEnabled")[0] == 1
+        except OSError:
+            return False
+
+    @staticmethod
+    def stop_process(proc: subprocess.Popen, sig: int | None = None) -> None:
+        """Cleanup for a process a test started with Popen: kill it and its
+        children, and wait for it within a bound so a stuck process fails the
+        test instead of stalling the suite."""
+        if sig is None:
+            kill_process_tree(proc)
+        else:
+            kill_process_tree(proc, sig)
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
     @classmethod
     def _require_supported_os(cls) -> None:
         if platform.system() not in {"Linux", "Darwin", "Windows"}:
@@ -122,25 +292,31 @@ class BakeTests(unittest.TestCase):
         env: dict[str, str] | None = None,
     ) -> str:
         run_cwd = str(cwd if cwd is not None else cls.repo_root)
-        proc = subprocess.run(
-            args,
-            cwd=run_cwd,
-            env=env if env is not None else cls.env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-
-        output = (proc.stdout or "") + (proc.stderr or "")
-        if proc.returncode != 0:
+        returncode, output = cls._run(args, run_cwd, env)
+        if returncode != 0:
             raise AssertionError(
                 "Command failed with non-zero exit status\n"
                 f"cwd: {run_cwd}\n"
                 f"cmd: {' '.join(args)}\n"
-                f"exit code: {proc.returncode}\n"
+                f"exit code: {returncode}\n"
                 f"output:\n{output}"
             )
         return output
+
+    @classmethod
+    def _run(cls, args: list[str], cwd: str, env: dict[str, str] | None) -> tuple[int, str]:
+        """Run args and return its exit code and output, failing the test
+        instead of hanging when it runs longer than COMMAND_TIMEOUT."""
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=env if env is not None else cls.env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        out, err = communicate_or_kill(proc)
+        return proc.returncode, out + err
 
     @classmethod
     def bake(
@@ -159,17 +335,8 @@ class BakeTests(unittest.TestCase):
         env: dict[str, str] | None = None,
     ) -> str:
         run_cwd = str(cwd if cwd is not None else cls.repo_root)
-        proc = subprocess.run(
-            [str(cls.bake_bin), *args],
-            cwd=run_cwd,
-            env=env if env is not None else cls.env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-
-        output = (proc.stdout or "") + (proc.stderr or "")
-        if proc.returncode == 0:
+        returncode, output = cls._run([str(cls.bake_bin), *args], run_cwd, env)
+        if returncode == 0:
             raise AssertionError(
                 "Expected command to fail but it succeeded\n"
                 f"cwd: {run_cwd}\n"
@@ -312,7 +479,10 @@ class BakeTests(unittest.TestCase):
         end-to-end tests, which report their edge cases as unrelated build
         failures.
         """
-        self.run_cmd(["make", "unit"])
+        if self._use_msvc():
+            self.msvc_build(unit=True)
+        else:
+            self.run_cmd(["make", "unit"])
         unit_bin = self.repo_root / "build" / f"bake_unit_tests{EXE_SUFFIX}"
         output = self.run_cmd([str(unit_bin)])
         self.assertIn("0 failures", output, output)
@@ -481,7 +651,7 @@ class BakeTests(unittest.TestCase):
             "// Comment out this line when using as DLL\n"
             "#define examples_c_pkg_amalgamate_shared_STATIC\n"))
 
-        lib = ctypes.CDLL(str(library))
+        lib = self.load_library(str(library))
         self.assertEqual(lib.examples_shared_value(), 42)
         self.assertFalse(hasattr(lib, "examples_shared_extra"))
 
@@ -505,23 +675,30 @@ class BakeTests(unittest.TestCase):
             ["--amalgamate", "examples_c_pkg_amalgamate_shared", "--trace"],
             cwd=project_dir))
 
+        # bake drives MSVC on Windows, which spells flags /c and /D and has
+        # no libm (bake drops "m" from its libraries).
+        msvc = platform.system() == "Windows"
+        compile_flag = " /c " if msvc else " -c "
         compile_lines = [line for line in output.splitlines()
-                         if " -c " in line and "examples_c_pkg_amalgamate_shared.c" in line]
+                         if compile_flag in line and "examples_c_pkg_amalgamate_shared.c" in line]
         self.assertEqual(len(compile_lines), 1, output)
         compile_line = compile_lines[0]
-        self.assertIn("-Dexamples_c_pkg_amalgamate_shared_EXPORTS", compile_line)
+        self.assertIn(("/D" if msvc else "-D") + "examples_c_pkg_amalgamate_shared_EXPORTS",
+                      compile_line)
         self.assertNotIn("EXAMPLES_SHARED_PARENT_ONLY", compile_line)
-        if platform.system() != "Windows":
+        if not msvc:
             self.assertIn("-fPIC", compile_line)
 
         library_name = self.shared_library_name("examples_c_pkg_amalgamate_shared")
         link_lines = [line for line in output.splitlines()
-                      if library_name in line and " -c " not in line]
+                      if library_name in line and compile_flag not in line
+                      and not line.startswith("   Creating library")]
         self.assertEqual(len(link_lines), 1, output)
-        self.assertIn("-lm", link_lines[0])
+        if not msvc:
+            self.assertIn("-lm", link_lines[0])
 
         gen_dir = project_dir / ".bake" / "amalgamate" / "examples_c_pkg_amalgamate_shared"
-        lib = ctypes.CDLL(str(self.amalgamate_build_root(gen_dir) / library_name))
+        lib = self.load_library(str(self.amalgamate_build_root(gen_dir) / library_name))
         self.assertEqual(lib.examples_shared_value(), 42)
         self.assertEqual(lib.examples_shared_extra(), 7)
 
@@ -535,7 +712,7 @@ class BakeTests(unittest.TestCase):
 
         self.assertEqual(distr_source.read_text(), expected)
         gen_dir = project_dir / ".bake" / "amalgamate" / "shared_mini"
-        lib = ctypes.CDLL(str(
+        lib = self.load_library(str(
             self.amalgamate_build_root(gen_dir) / self.shared_library_name("shared_mini")))
         self.assertEqual(lib.examples_shared_value(), 42)
 
@@ -610,14 +787,14 @@ class BakeTests(unittest.TestCase):
     def test_amalgamate_option_uses_files_in_the_project_root(self) -> None:
         project_dir, _ = self.write_simple_app_project(
             "amalg_root_files", "int main(void) { return 0; }\n")
-        (project_dir / "rootlib.h").write_text("int rootlib_value(void);\n")
+        (project_dir / "rootlib.h").write_text(DLL_EXPORT + "int rootlib_value(void);\n")
         (project_dir / "rootlib.c").write_text(
             '#include "rootlib.h"\nint rootlib_value(void) { return 5; }\n')
 
         self.bake(["--amalgamate", "rootlib"], cwd=project_dir)
 
         gen_dir = project_dir / ".bake" / "amalgamate" / "rootlib"
-        lib = ctypes.CDLL(str(
+        lib = self.load_library(str(
             self.amalgamate_build_root(gen_dir) / self.shared_library_name("rootlib")))
         self.assertEqual(lib.rootlib_value(), 5)
         self.assertEqual(
@@ -631,7 +808,7 @@ class BakeTests(unittest.TestCase):
             '#include "amalg_same.h"\nint amalg_same_value(void) { return 3; }\n')
         (project_dir / "include").mkdir()
         (project_dir / "include" / "amalg_same.h").write_text(
-            "int amalg_same_value(void);\n")
+            DLL_EXPORT + "int amalg_same_value(void);\n")
         (project_dir / "project.json").write_text(
             '{\n'
             '    "id": "amalg_same",\n'
@@ -650,7 +827,9 @@ class BakeTests(unittest.TestCase):
         self.assertTrue(static_lib.is_file(), f"Expected parent library at {static_lib}")
         self.assertTrue(shared_lib.is_file(), f"Expected shared library at {shared_lib}")
         self.assertFalse((project_dir / ".bake" / "amalgamate").exists())
-        self.assertEqual(ctypes.CDLL(str(shared_lib)).amalg_same_value(), 3)
+        lib = self.load_library(str(shared_lib))
+        self.assertEqual(lib.amalg_same_value(), 3)
+        self.unload_library(lib)
 
         self.bake(["clean", "--amalgamate", "amalg_same", "--local-env=amalg"],
                   cwd=project_dir)
@@ -1230,6 +1409,78 @@ class BakeTests(unittest.TestCase):
             before_mtime,
             "Expected build to update artefact after touching project.json",
         )
+
+    def test_header_change_rebuilds_dependent_sources(self) -> None:
+        """Editing a header recompiles every source that includes it.
+
+        direct.c includes the header, indirect.c includes it through another
+        header, and unrelated.c does not include it and must stay untouched.
+        """
+        stamp = int(time.time() * 1_000_000)
+        root = self.repo_root / "test" / "tmp" / f"header_deps_{stamp}"
+        (root / "src").mkdir(parents=True)
+        (root / "include").mkdir(parents=True)
+        (root / "project.json").write_text(
+            "{\n"
+            f'    "id": "header_deps_{stamp}",\n'
+            '    "type": "application"\n'
+            "}\n"
+        )
+        header = root / "include" / "shared.h"
+        header.write_text("#define SHARED_VALUE 1\n")
+        (root / "include" / "wrapper.h").write_text('#include "shared.h"\n')
+        (root / "src" / "direct.c").write_text(
+            '#include "shared.h"\n'
+            "int direct_value(void) { return SHARED_VALUE; }\n"
+        )
+        (root / "src" / "indirect.c").write_text(
+            '#include "wrapper.h"\n'
+            "int indirect_value(void) { return SHARED_VALUE * 10; }\n"
+        )
+        (root / "src" / "unrelated.c").write_text(
+            "int unrelated_value(void) { return 100; }\n"
+        )
+        (root / "src" / "main.c").write_text(
+            "#include <stdio.h>\n"
+            "int direct_value(void);\n"
+            "int indirect_value(void);\n"
+            "int unrelated_value(void);\n"
+            "int main(void) {\n"
+            '    printf("values=%d,%d,%d\\n",\n'
+            "        direct_value(), indirect_value(), unrelated_value());\n"
+            "    return 0;\n"
+            "}\n"
+        )
+
+        output = self.strip_ansi(self.bake(["run", str(root)], cwd=self.repo_root))
+        self.assertIn("values=1,10,100", output)
+
+        obj_dirs = sorted(root.glob(".bake/*/obj"))
+        self.assertEqual(len(obj_dirs), 1, f"Expected one object directory under {root / '.bake'}")
+        obj_dir = obj_dirs[0] / "src"
+
+        def obj_mtimes() -> dict[str, int]:
+            return {
+                name: (obj_dir / f"{name}.c{OBJ_SUFFIX}").stat().st_mtime_ns
+                for name in ("direct", "indirect", "unrelated", "main")
+            }
+
+        before = obj_mtimes()
+        time.sleep(0.05)
+        header.write_text("#define SHARED_VALUE 2\n")
+
+        output = self.strip_ansi(self.bake(["run", str(root)], cwd=self.repo_root))
+        self.assertIn("values=2,20,100", output)
+
+        after = obj_mtimes()
+        self.assertGreater(after["direct"], before["direct"],
+            "Expected source that includes the header directly to be rebuilt")
+        self.assertGreater(after["indirect"], before["indirect"],
+            "Expected source that includes the header indirectly to be rebuilt")
+        self.assertEqual(after["unrelated"], before["unrelated"],
+            "Expected source that does not include the header to be left alone")
+        self.assertEqual(after["main"], before["main"],
+            "Expected source that does not include the header to be left alone")
 
     def test_build_app_with_json_comments(self) -> None:
         target = "test/projects/c/app_w_comments"
@@ -1986,6 +2237,66 @@ class BakeTests(unittest.TestCase):
             f"cannot build dependency {pkg_id} with the defines of {app_id}",
             output,
         )
+
+    def test_bundle_path_builds_the_project_it_names(self) -> None:
+        ws, pkg_dir, app_dir, pkg_id, _ = self.write_use_defines_workspace(
+            "bundle_path", 7)
+        local_dir = ws / "local_pkg"
+        shutil.copytree(pkg_dir, local_dir)
+        source = local_dir / "src" / "main.c"
+        source.write_text(source.read_text().replace(
+            "return PKG_VALUE;", "return PKG_VALUE * 100;"))
+
+        project_json = app_dir / "project.json"
+        cfg = json.loads(project_json.read_text())
+        cfg["bundle"] = {
+            pkg_id: {"path": "../local_pkg", "build-system": "bake"}
+        }
+        project_json.write_text(json.dumps(cfg) + "\n")
+
+        # The environment does not have the package: only the path does
+        output = self.strip_ansi(self.bake(["run"], cwd=app_dir))
+        self.assertIn("value=700", output)
+
+        output = self.bake(["bundle", "update"], cwd=app_dir)
+        self.assertIn("nothing to update", output)
+
+        # The path wins over an installed package, and without it that one is used
+        self.bake(["build"], cwd=pkg_dir)
+        output = self.strip_ansi(self.bake(["rebuild"], cwd=app_dir))
+        self.assertIn("local_pkg", output)
+        output = self.strip_ansi(self.bake(["run"], cwd=app_dir))
+        self.assertIn("value=700", output)
+
+        shutil.rmtree(local_dir)
+        output = self.strip_ansi(self.bake(["run"], cwd=app_dir))
+        self.assertIn("value=7\n", output)
+
+    def test_bundle_path_applies_to_a_plain_use_entry(self) -> None:
+        ws, pkg_dir, app_dir, pkg_id, app_id = self.write_use_defines_workspace(
+            "bundle_path_plain", 7)
+        (app_dir / "project.json").write_text(json.dumps({
+            "id": app_id,
+            "type": "application",
+            "value": {"use": [pkg_id]},
+            "lang.c": {"defines": ["PKG_VALUE"]},
+            "bundle": {pkg_id: {"path": "../pkg", "build-system": "bake"}}
+        }) + "\n")
+
+        output = self.strip_ansi(self.bake(["run"], cwd=app_dir))
+        self.assertIn("value=0", output)
+
+    def test_bundle_path_requires_the_bake_build_system(self) -> None:
+        _, _, app_dir, pkg_id, _ = self.write_use_defines_workspace(
+            "bundle_path_build_system", 7)
+        project_json = app_dir / "project.json"
+        for bundle in ({"path": "../pkg"}, {"build-system": "bake"}):
+            cfg = json.loads(project_json.read_text())
+            cfg["bundle"] = {pkg_id: bundle}
+            project_json.write_text(json.dumps(cfg) + "\n")
+            output = self.strip_ansi(
+                self.bake_expect_failure(["build"], cwd=app_dir))
+            self.assertIn("must be used together", output)
 
     def test_use_entry_requires_a_name(self) -> None:
         stamp = int(time.time() * 1_000_000)
@@ -2831,9 +3142,18 @@ class BakeTests(unittest.TestCase):
 
         for jobs in ("1", "3"):
             report = project_dir / f"report_{jobs}.json"
+            events = project_dir / f"events_{jobs}.jsonl"
             self.bake_expect_failure(
-                [local_env, "run", ".", "--", "-j", jobs, "--json", str(report)],
+                [local_env, "run", ".", "--", "-j", jobs, "--json", str(report),
+                 "--events", str(events)],
                 cwd=project_dir)
+            lines = [json.loads(l) for l in events.read_text().splitlines()]
+            starts = {e["case"] for e in lines if e["event"] == "start"}
+            ends = {e["case"]: e for e in lines if e["event"] == "end"}
+            self.assertEqual(starts, {"ok", "bad", "none"})
+            self.assertEqual({c: e["status"] for c, e in ends.items()},
+                             {"ok": "pass", "bad": "fail", "none": "empty"})
+            self.assertIn("Alpha.bad", ends["bad"]["log"])
             self.assertTrue(report.is_file(), f"missing report {report}")
             data = json.loads(report.read_text())
             self.assertEqual(data["project"], project_id)
@@ -4160,9 +4480,12 @@ class BakeTests(unittest.TestCase):
              *bench_args, "--json", str(baseline)],
             cwd=project_dir)
 
+        # Samples this short vary by more than the default 5% threshold on a
+        # busy machine (+160% was seen on Windows), so the same code is
+        # compared with a threshold noise cannot cross.
         output = self.strip_ansi(self.bake(
             ["--local-env=bench_baseline", "run", ".", "--",
-             *bench_args, "--baseline", str(baseline)],
+             *bench_args, "--baseline", str(baseline), "--threshold", "10"],
             cwd=project_dir))
         self.assertIn("vs baseline", output)
         self.assertIn("0 regression(s)", output)
@@ -4443,6 +4766,7 @@ class BakeTests(unittest.TestCase):
         self.assertEqual([child["name"] for child in links[0]["children"]], ["embed"])
         self.assertEqual(report["totals"]["project"][app_id]["files"], 1)
 
+    @unittest.skipIf(shutil.which("cloc") is None, "cloc not available on PATH")
     def test_build_json_reports_lines_of_code(self) -> None:
         project_dir, app_id = self.write_build_json_app("build_json_loc")
         (project_dir / "include").mkdir()
@@ -4474,6 +4798,7 @@ class BakeTests(unittest.TestCase):
         self.assertEqual(workspace_loc["code"], project_loc["code"])
         self.assertEqual(workspace_loc["by_language"], project_loc["by_language"])
 
+    @unittest.skipIf(shutil.which("cloc") is None, "cloc not available on PATH")
     def test_build_json_reports_lines_of_code_per_file(self) -> None:
         project_dir, app_id = self.write_build_json_app("build_json_loc_by_file")
         (project_dir / "include" / "sub").mkdir(parents=True)
@@ -4975,15 +5300,7 @@ class BakeTests(unittest.TestCase):
             start_new_session=True,
         )
 
-        def stop_group() -> None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                proc.kill()
-
-        self.addCleanup(proc.stdout.close)
-        self.addCleanup(proc.wait)
-        self.addCleanup(stop_group)
+        self.addCleanup(self.stop_process, proc)
 
         matched = self.ps_wait_for(env, lambda entry: entry["project"] == app_id)
         self.assertTrue(matched, f"bake ps did not list {app_id}")
@@ -5004,7 +5321,9 @@ class BakeTests(unittest.TestCase):
         table = self.strip_ansi(self.bake(["ps"], env=env))
         self.assertIn(str(entry["pid"]), table)
         self.assertIn(f"local:{env_name}", table)
-        self.assertIn("PID", table.splitlines()[0])
+        # Windows warns first that only registered processes are listed.
+        header = next(line for line in table.splitlines() if not line.startswith("[warning]"))
+        self.assertIn("PID", header)
 
         self.bake(["ps", "--kill", env_name], env=env)
         self.assertTrue(
@@ -5013,7 +5332,7 @@ class BakeTests(unittest.TestCase):
         )
         proc.wait(timeout=60)
 
-        output = self.strip_ansi(proc.stdout.read())
+        output = self.strip_ansi(communicate_or_kill(proc, 60)[0])
         self.assertIn(f"started {app_id}", output)
         self.assertIn("bake3 ps", output)
 
@@ -5041,8 +5360,7 @@ class BakeTests(unittest.TestCase):
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.kill)
+        self.addCleanup(self.stop_process, proc)
 
         matched = self.ps_wait_for(env, lambda entry: entry["pid"] == proc.pid)
         if not matched and platform.system() == "Windows":
@@ -5081,15 +5399,7 @@ class BakeTests(unittest.TestCase):
             start_new_session=True,
         )
 
-        def stop_group() -> None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                proc.kill()
-
-        self.addCleanup(proc.stdout.close)
-        self.addCleanup(proc.wait)
-        self.addCleanup(stop_group)
+        self.addCleanup(self.stop_process, proc)
 
         matched = self.ps_wait_for(env, lambda entry: entry["project"] == app_id)
         self.assertTrue(matched, f"bake ps did not list {app_id}")
@@ -5136,7 +5446,7 @@ class BakeTests(unittest.TestCase):
         )
         proc.wait(timeout=60)
 
-        started = self.strip_ansi(proc.stdout.read())
+        started = self.strip_ansi(communicate_or_kill(proc, 60)[0])
         self.assertIn("env local)", started)
 
     def test_ps_kill_rejects_unknown_targets(self) -> None:
@@ -5820,11 +6130,24 @@ class BakeTests(unittest.TestCase):
         root = self.repo_root / "test" / "tmp" / f"{name}_{stamp}"
         (root / "src").mkdir(parents=True)
         log = root / "lint.log"
+        # bake lints files in parallel, and Windows has no atomic append, so
+        # the log is written under a lock (a directory, created atomically).
+        # The path is logged normalized: on Windows bake passes it with mixed
+        # separators.
         (root / "lint.py").write_text(
-            "import sys\n"
+            "import os, sys, time\n"
             "path, action = sys.argv[1], sys.argv[2]\n"
-            "with open('lint.log', 'a') as f:\n"
-            "    f.write(path + ' ' + action + '\\n')\n"
+            "while True:\n"
+            "    try:\n"
+            "        os.mkdir('lint.lock')\n"
+            "        break\n"
+            "    except FileExistsError:\n"
+            "        time.sleep(0.01)\n"
+            "try:\n"
+            "    with open('lint.log', 'a') as f:\n"
+            "        f.write(os.path.normpath(path) + ' ' + action + '\\n')\n"
+            "finally:\n"
+            "    os.rmdir('lint.lock')\n"
             "text = open(path).read()\n"
             "if action == 'autofix':\n"
             "    text = text.replace('LINT_BAD', 'LINT_OK')\n"
@@ -6749,17 +7072,9 @@ class BakeTests(unittest.TestCase):
             start_new_session=True,
         )
 
-        def stop_server_group() -> None:
-            # bake spawns the web server as a child, so terminating bake alone
-            # leaves the port bound.
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                proc.terminate()
-
-        self.addCleanup(proc.stdout.close)
-        self.addCleanup(proc.wait)
-        self.addCleanup(stop_server_group)
+        # bake spawns the web server as a child, so terminating bake alone
+        # leaves the port bound.
+        self.addCleanup(self.stop_process, proc, signal.SIGTERM)
 
         url = None
         deadline = time.time() + 60
@@ -7837,6 +8152,22 @@ class BakeTests(unittest.TestCase):
         output = self.strip_ansi(self.bake(["--local-env", "run", "mathapp"], cwd=root))
         self.assertIn("value=21", output)
 
+    def test_bundle_is_not_rebuilt_for_another_target(self) -> None:
+        self.require_cmake_bundle_tools()
+        stamp = int(time.time() * 1_000_000)
+        root = self.repo_root / "test" / "tmp" / f"bundle_once_{stamp}"
+        repo = root / "calc_repo"
+
+        self.write_cmake_bundle_source(repo, 5)
+        self._git_init_repo(repo)
+        self.write_cmake_bundle_consumer(
+            root, stamp, f'{{ "repository": "{repo.as_posix()}", "library": "calc" }}')
+
+        # The target path and the path mathpkg is discovered at must agree
+        for target, builds in (("mathpkg", True), ("mathapp", False), ("mathpkg", False)):
+            output = self.strip_ansi(self.bake(["--local-env", "build", target], cwd=root))
+            self.assertEqual("building calc" in output, builds, f"{target}:\n{output}")
+
     def test_bundle_profile_pins_the_cmake_build_type(self) -> None:
         self.require_cmake_bundle_tools()
         stamp = int(time.time() * 1_000_000)
@@ -7907,6 +8238,14 @@ class BakeTests(unittest.TestCase):
         self.require_cmake_bundle_tools()
         stamp = int(time.time() * 1_000_000)
         root = self.repo_root / "test" / "tmp" / f"bundle_commit_{stamp}"
+        # A pinned bundle builds under .bake/bundles/<id>/commits/<sha>/build,
+        # where the files MSBuild writes for its CMake probe pass MAX_PATH
+        # unless the checkout is near the drive root.
+        build_dir = (root / "mathpkg" / ".bake" / "bundles" / "calc" / "commits" / ("0" * 40)
+                     / "build" / "x64-Windows-debug")
+        if len(str(build_dir)) + 110 > 260 and not self.windows_long_paths_enabled():
+            self.skipTest("Windows long paths are disabled and the pinned bundle build "
+                          "path exceeds MAX_PATH")
         repo = root / "calc_repo"
 
         self.write_cmake_bundle_source(repo, 11)

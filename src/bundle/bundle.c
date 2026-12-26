@@ -86,7 +86,13 @@ static char* bake_bundle_fingerprint(
     ecs_strbuf_append(&buf, "subdir=%s\n", bundle->subdir ? bundle->subdir : "");
     ecs_strbuf_append(&buf, "library=%s\n", bundle->library ? bundle->library : "");
     ecs_strbuf_append(&buf, "header_only=%d\n", bundle->header_only ? 1 : 0);
-    ecs_strbuf_append(&buf, "install_dir=%s\n", install_dir ? install_dir : "");
+    /* One spelling of the path: on Windows its separators depend on whether the
+     * project is the build target or was discovered. */
+    ecs_strbuf_appendstr(&buf, "install_dir=");
+    for (const char *ch = install_dir ? install_dir : ""; *ch; ch++) {
+        ecs_strbuf_appendch(&buf, bake_path_is_sep(*ch) ? '/' : *ch);
+    }
+    ecs_strbuf_appendch(&buf, '\n');
     for (int32_t i = 0; i < bundle->cmake_args.count; i++) {
         ecs_strbuf_append(&buf, "cmake_arg=%s\n", bundle->cmake_args.items[i]);
     }
@@ -359,6 +365,11 @@ static int bake_bundle_update_one(
     const bake_project_cfg_t *cfg,
     const bake_bundle_t *bundle)
 {
+    if (bundle->path) {
+        printf("[bake] bundle '%s' is the project at '%s'; nothing to update\n",
+            bundle->id, bundle->path);
+        return 0;
+    }
     if (bundle->commit && bundle->commit[0]) {
         printf("[bake] bundle '%s' is pinned to commit '%s'; nothing to update\n",
             bundle->id, bundle->commit);
@@ -553,6 +564,14 @@ static int bake_bundle_run_cmake(
     ecs_strbuf_append(&configure,
         "%s -S %s -B %s -DCMAKE_INSTALL_PREFIX=%s -DCMAKE_BUILD_TYPE=%s -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         cmake_launcher, quoted_src, quoted_build, quoted_install, build_type);
+#if defined(_WIN32)
+    /* Match the /MD runtime bake uses for MSVC projects; ignored by MinGW. */
+    if (!bake_target_is_emscripten()) {
+        ecs_strbuf_appendstr(&configure,
+            " -DCMAKE_POLICY_DEFAULT_CMP0091=NEW"
+            " -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL");
+    }
+#endif
     for (int32_t i = 0; i < bundle->cmake_args.count; i++) {
         char *q = bake_shell_quote_arg(bundle->cmake_args.items[i]);
         ecs_strbuf_append(&configure, " %s", q);
@@ -975,11 +994,12 @@ cleanup:
     return rc;
 }
 
-bool bake_bundle_is_declared(const bake_project_cfg_t *cfg, const char *id) {
+bool bake_bundle_is_fetched(const bake_project_cfg_t *cfg, const char *id) {
     if (!cfg || !id) {
         return false;
     }
-    return bake_bundle_list_find(&cfg->bundles, id) != NULL;
+    const bake_bundle_t *bundle = bake_bundle_list_find(&cfg->bundles, id);
+    return bundle && !bundle->path;
 }
 
 int bake_bundle_prepare_for_project(bake_context_t *ctx, bake_project_cfg_t *cfg) {
@@ -994,7 +1014,7 @@ int bake_bundle_prepare_for_project(bake_context_t *ctx, bake_project_cfg_t *cfg
     int32_t count = bake_bundle_list_count(&cfg->bundles);
     for (int32_t i = 0; i < count; i++) {
         const bake_bundle_t *bundle = bake_bundle_list_get(&cfg->bundles, i);
-        if (!bundle) continue;
+        if (!bundle || bundle->path) continue;
         if (bake_bundle_prepare_one(ctx, cfg, bundle) != 0) {
             return -1;
         }

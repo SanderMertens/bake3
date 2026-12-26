@@ -173,10 +173,9 @@ static int bake_collect_visit(const bake_dir_entry_t *entry, void *ctx_ptr) {
     }
     ecs_os_free(obj_parent);
 
-    char *dep_path = NULL;
-    if (ctx->compiler_kind != BAKE_COMPILER_MSVC) {
-        dep_path = flecs_asprintf("%s.d", obj_path);
-    }
+    /* gcc/clang write a make depfile here, MSVC a /sourceDependencies JSON
+     * file. bake_depfile_outdated tells the two formats apart. */
+    char *dep_path = flecs_asprintf("%s.d", obj_path);
 
     int rc = bake_compile_list_append(ctx->units, entry->path, obj_path, dep_path, cpp);
     if (rc == 0) {
@@ -343,12 +342,6 @@ static void bake_append_dep_includes(
 
 int bake_generate_config_header(ecs_world_t *world, const bake_project_cfg_t *cfg) {
     int rc = -1;
-    ecs_entity_t project = 0;
-    const BakeProject *p = bake_model_find_project(world, cfg->id, &project);
-    if (!p || !project) {
-        return -1;
-    }
-
     char *include_root = NULL;
     char *project_dir = NULL;
     char *header_path = NULL;
@@ -465,8 +458,8 @@ int bake_generate_config_header(ecs_world_t *world, const bake_project_cfg_t *cf
         ecs_strbuf_append(&header, "  #define %s __declspec(dllexport)\n", api_macro);
         ecs_strbuf_append(&header, "#elif defined(%s_EXPORTS)\n", project_macro);
         ecs_strbuf_append(&header, "  #define %s __attribute__((__visibility__(\"default\")))\n", api_macro);
-        ecs_strbuf_appendstr(&header, "#elif defined(_MSC_VER)\n");
-        ecs_strbuf_append(&header, "  #define %s __declspec(dllimport)\n", api_macro);
+        /* No dllimport branch: with MSVC bake links packages as static
+         * libraries, so dependees must reference their symbols directly. */
         ecs_strbuf_appendstr(&header, "#else\n");
         ecs_strbuf_append(&header, "  #define %s\n", api_macro);
         ecs_strbuf_appendstr(&header, "#endif\n");
